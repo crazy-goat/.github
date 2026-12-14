@@ -12,6 +12,8 @@ Everything is written in **English**: code, comments, commits, docs, issues, PRs
 - Work is driven by the **lowest open milestone** (`vX.Y.Z`).
 - Every open issue in a milestone has one `type:*` and one `priority:*` label.
 - Merge with **squash** only, and only when CI (`ci-ok`) is green on a branch that is up to date with the default branch.
+- Rebase onto `origin/<default>` **right before opening the pull request**, never rely on
+  the base the worktree was created from.
 - Update `CHANGELOG.md` in every PR that changes user-visible behaviour.
 - The coder and the reviewer are **subagents** with a fresh context. They talk through
   two scratch files, `findings.md` and `review.md`, in the worktree root. Both are
@@ -34,22 +36,29 @@ bin/pick-issue.sh --milestone=v1.2.0
 bin/pick-issue.sh --json          # machine-readable, for agents
 ```
 
-The script needs only `gh`. It finds the **lowest open milestone**, scores its
-open issues from labels, title, age and comment count (it never reads issue
-bodies, so it is cheap for an agent), and prints the top candidates with the
-score breakdown. You still make the final pick. Blocked issues
-(`status:blocked`, `status:needs-info`) are ranked last.
+The script needs `gh` (plus coreutils and bash 5+). It finds the **lowest open
+milestone**, scores its open issues from labels, title, age and comment count (it
+never reads issue bodies, so it is cheap for an agent), and prints the top
+candidates with the score breakdown. You still make the final pick. Blocked
+issues (`status:blocked`, `status:needs-info`) are ranked last.
 
 - **Release gate:** when the lowest milestone has no open issues left, the script
   exits with code **3** and prints `RELEASE NEEDED`. Stop. Cut the release first
   (see [release-workflow.md](release-workflow.md)), then run the script again.
   Do not take issues from a higher milestone.
-- **Empty milestone:** a milestone with no issues at all — 0 open *and* 0 closed —
-  exits with code **4** and prints `MILESTONE EMPTY`. Nothing was ever done under
-  it, so there is no release to cut: assign issues to it, or close it so the next
-  milestone is picked. With an explicit `--milestone`, closing it does **not** advance
-  the selection — drop the flag, or name a milestone that has issues. Triage keeps
-  creating milestones, so this is a normal state to hit, not a release signal.
+- **Empty milestone:** when the lowest milestone has no issues at all (0 open,
+  0 closed), the script exits with code **4** and prints `MILESTONE EMPTY` —
+  there is nothing to release. Assign issues to it or close it, then run the
+  script again. In `--json` mode it emits `milestone_empty: true`.
+- **Detached runs:** launch the script through a 60-second watchdog, so a hang
+  cannot outlive the session (issue #461):
+  - Linux / GNU coreutils: `timeout 60 bin/pick-issue.sh …`
+  - macOS without coreutils: `perl -e 'alarm 60; exec @ARGV' bin/pick-issue.sh …`
+    (or `brew install coreutils` and use `gtimeout 60 bin/pick-issue.sh …`)
+
+  The macOS system bash 3.2
+  is unsupported — the script warns on stderr and continues; install bash 5
+  (`brew install bash`) for a supported environment.
 - Read the issue, including **Where to start** and **Definition of done**.
 
 ## 2. Create a worktree
@@ -60,7 +69,13 @@ cd <worktree path printed by the script>
 ```
 
 The script fetches the default branch and creates a worktree on branch
-`<type>/issue-<N>-<slug>`. You choose where it goes; the first match wins:
+`<type>/issue-<N>-<slug>` from the `origin/<default>` it just fetched, so the
+base is current at creation. It still ages while the branch is coded and
+reviewed: a branch created and reviewed an hour later is already behind, and
+the missing commits can change exactly what the branch documents (issue #723).
+Step 5 therefore rebases again right before the pull request is opened.
+
+You choose where the worktree goes; the first match wins:
 
 1. `--dir <path>`: exactly `<path>` (a relative path is relative to where you are),
 2. `WORKTREES_DIR=<dir>` in the environment: `<dir>/<repo>/issue-<N>`,
@@ -92,11 +107,46 @@ time. See [Worktree-safe repositories](#worktree-safe-repositories).
 - Make the smallest correct change that satisfies the Definition of done.
 - Add or update tests. A bug fix starts with a test that fails.
 - Run the checks from `AGENTS.md` until they pass.
-- Update `CHANGELOG.md` under `[Unreleased]` and the docs.
+- Update `CHANGELOG.md` under `[Unreleased]` and the docs. Append the entry under the
+  existing heading that matches the change (`### Added`, `### Changed`, `### Fixed`, …);
+  do not start a second heading of the same type. `ChangelogStructureGuardTest` fails on a
+  repeated or out-of-order heading.
 - **Commit** with [Conventional Commits](https://www.conventionalcommits.org/)
   (`fix: handle empty response (#42)`). **Do not push.**
-- On a second or later round, first read `review.md` and fix every open point. When a
-  point lists several hits of one pattern, fix every hit, not only the first one.
+- On a second or later round, first read `review.md` and fix every open point.
+
+### After a rebase or an amend
+
+A rebase onto a moving default branch rewrites the commit and can damage it
+silently: a sentence can disappear from the message, a conflict resolution can
+drop the final newline of a Markdown file or leave a conflict marker in it
+(PHP-CS-Fixer and PHPStan do not look at Markdown), and a squash/fixup can bring back
+a file that does not belong to the issue. Run all four checks after **every**
+rebase or amend, before pushing, and read their output:
+
+```bash
+git log -1 --format=%B                    # (a) the message, end to end
+git diff origin/master...HEAD | grep -n '^\\ No newline at end of file'   # (b)
+git diff --check origin/master...HEAD     # (b) whitespace errors and conflict markers
+git grep -n '^<<<<<<<'                    # (c) conflict markers in the worktree
+git diff --stat origin/master...HEAD      # (d) only the intended files changed
+```
+
+- (a) The message must still be the one you wrote. A rebase or a squash can
+  drop a sentence without any conflict.
+- (b) A `\ No newline at end of file` line means the conflict resolution dropped
+  the file's final newline. The marker line starts with a backslash and a space,
+  so the grep matches only that form and not a line that merely quotes the
+  phrase (this document does). Both commands compare the branch with
+  `origin/master`, because after a commit the working tree is clean and a plain
+  `git diff --check` would print nothing. `git diff --check` reports trailing
+  whitespace and leftover conflict markers in the diff. `grep` exits with
+  status 1 when it finds no marker, which is the good case; do not chain it
+  with `&&` in a script.
+- (c) `git grep -n '^<<<<<<<'` must print nothing. It exits with status 1 when
+  there is no match, so do not chain it with `&&` in a script.
+- (d) The stat must list only the files this issue changes. An unexpected file
+  means the rebase or the conflict resolution picked up someone else's work.
 
 **Coder output contract.** The coder always reports: (1) the changed files, (2) the
 biggest problem met on the way, and (3) every bug or weak spot noticed, **including ones
@@ -112,13 +162,6 @@ leftovers (debug code, commented-out code), and that everything is in English.
 
 - It reads `review.md` first. For every earlier point it writes: **fixed**, **still
   present**, or **not a real problem** (with evidence). Then it looks for new problems.
-- From round 2 on, it looks for new problems first in the commits since the last
-  reviewed commit. A new point in code that an earlier round already saw is allowed only
-  for a real defect, marked "missed in round K". Style notes on that code do not block.
-- Each problem names its pattern (the kind of mistake). The reviewer searches the diff and
-  the touched files for the same pattern and lists every hit, so one round fixes them all.
-- Each round adds a `## Round K` section with a `Reviewed: <commit>` line to the end of
-  `review.md` and keeps the earlier rounds.
 - New in-scope problems go to `review.md`. New out-of-scope problems go to
   `findings.md` (role `review`), as in step 3.
 - **Every point gets an answer**, including nits. Silence is not an answer.
@@ -128,15 +171,33 @@ leftovers (debug code, commented-out code), and that everything is in English.
 
 A finding entry has: role, `file:line`, what is wrong, severity, and a suggested fix.
 
-## 5. Push, open the pull request, wait for CI
+## 5. Rebase, push, open the pull request, wait for CI
 
-Only after the review accepts:
+Only after the review accepts. First rebase onto the default branch as it is
+**now**, not as it was when the worktree was created, so the branch is tested
+against the code that will land:
+
+```bash
+git fetch origin
+git log --oneline HEAD..origin/<default>
+git rebase origin/<default>
+```
+
+Read that list before the rebase. A clean rebase does not refresh prose that
+described the old code: when a commit adds an option key or an entry point, the
+documentation written on the previous base stays wrong even though the checks
+stay green. Update anything the list contradicts, resolve any conflict — the
+`CHANGELOG.md` entry is the common one — run the checks again, then push and
+open the pull request:
 
 ```bash
 git push -u origin HEAD
 gh pr create --fill --body "Closes #<N>"
 gh pr checks --watch
 ```
+
+If you rebased or amended since the last check, run the
+[post-rebase checks](#after-a-rebase-or-an-amend) first.
 
 - The PR title is a Conventional Commit. With squash merge it becomes the commit message.
 - Use the PR template. Put `Closes #<N>` in the description.
@@ -161,7 +222,18 @@ gh pr update-branch            # merges the default branch into the PR branch
 ```
 
 On a conflict, merge or rebase the default branch into the worktree branch, resolve the
-conflicts, run the checks, push, and go back to **step 5**.
+conflicts, run the [post-rebase checks](#after-a-rebase-or-an-amend) and the checks from
+`AGENTS.md`, push, and go back to **step 5**.
+
+When the branch is checked out in a linked worktree, the canonical
+`gh pr merge --squash --delete-branch` merges but fails at its local
+branch-deletion step with
+`fatal: '<branch>' is already used by worktree at '<path>'`. The merge has
+landed; delete the remote branch manually, and let step 8 remove the local one:
+
+```bash
+git push origin --delete <branch>
+```
 
 Then check that the issue was closed (`gh issue view <N> --json state`). When the merge
 empties the milestone, go to [release-workflow.md](release-workflow.md) after step 8.
@@ -249,7 +321,9 @@ Every repo must allow several worktrees to build and test at the same time.
 - [ ] Issue picked with `bin/pick-issue.sh`; it has `type:*`, `priority:*` and a milestone
 - [ ] Work done in a worktree (not the main checkout), branch `<type>/issue-<N>-<slug>`
 - [ ] Tests added, all checks pass in the worktree
+- [ ] After every rebase or amend: message, newlines, conflict markers and diff stat checked
 - [ ] `CHANGELOG.md` and docs updated
+- [ ] Branch rebased onto `origin/<default>` right before the pull request was opened
 - [ ] Committed but not pushed before the review accepted
 - [ ] `review.md`: every point answered, no open points
 - [ ] `findings.md`: coder and review findings recorded
